@@ -5,6 +5,7 @@
 
 use std::fmt;
 use std::slice;
+use std::sync::Arc;
 
 /// The deepest array nesting [`parse`] accepts. An array that contains no other
 /// arrays has depth 1.
@@ -21,8 +22,9 @@ pub enum Value {
     Error(Vec<u8>),
     /// `:<number>\r\n`
     Integer(i64),
-    /// `$<length>\r\n<bytes>\r\n`
-    BulkString(Vec<u8>),
+    /// `$<length>\r\n<bytes>\r\n`. Shared, so that replying with a stored value
+    /// does not copy it before it is encoded.
+    BulkString(Arc<Vec<u8>>),
     /// `*<count>\r\n<elements>`
     Array(Vec<Value>),
     /// `$-1\r\n`
@@ -158,7 +160,7 @@ impl Parser<'_> {
             b'-' => Ok(Value::Error(self.line()?)),
             b':' => Ok(Value::Integer(self.integer()?)),
             b'$' => match self.length()? {
-                Some(len) => Ok(Value::BulkString(self.bulk(len)?)),
+                Some(len) => Ok(Value::BulkString(self.bulk(len)?.into())),
                 None => Ok(Value::NullBulkString),
             },
             b'*' => match self.length()? {
@@ -280,7 +282,7 @@ mod tests {
     }
 
     fn bulk(bytes: impl AsRef<[u8]>) -> Value {
-        Value::BulkString(bytes.as_ref().to_vec())
+        Value::BulkString(bytes.as_ref().to_vec().into())
     }
 
     /// Values paired with their exact encodings.

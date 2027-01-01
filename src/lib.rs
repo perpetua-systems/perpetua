@@ -4,3 +4,4 @@ mod command;
 mod request;
 pub mod resp;
 pub mod server;
+mod store;

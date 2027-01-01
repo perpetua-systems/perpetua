@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::io::{self, Write};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -12,6 +13,7 @@ use tokio::time;
 use crate::command;
 use crate::request::{RequestError, RequestReader};
 use crate::resp::Value;
+use crate::store::Store;
 
 /// The size of each connection's read buffer. It never grows, because the
 /// request reader takes everything out of it after each read.
@@ -29,14 +31,17 @@ const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Serves clients that connect to `listener`, each in its own task, forever.
+/// They share one store, which is empty at first.
 pub async fn serve(listener: TcpListener) -> ! {
+    let store = Arc::new(Store::default());
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
+                let store = Arc::clone(&store);
                 tokio::spawn(async move {
                     // An error here means that this client is gone, which
                     // concerns nobody else.
-                    let _ = handle_connection(stream).await;
+                    let _ = handle_connection(stream, &store).await;
                 });
             }
             Err(error) => {
@@ -54,7 +59,7 @@ pub async fn serve(listener: TcpListener) -> ! {
 /// clients send a whole pipeline before they read the first reply. As in Redis,
 /// there is no limit on the waiting replies: any limit would leave such a client
 /// and the server waiting for each other.
-async fn handle_connection(mut stream: TcpStream) -> io::Result<()> {
+async fn handle_connection(mut stream: TcpStream, store: &Store) -> io::Result<()> {
     // Replies are already batched, so delaying them further only adds latency.
     stream.set_nodelay(true)?;
     let (mut receiver, mut sender) = stream.split();
@@ -80,7 +85,7 @@ async fn handle_connection(mut stream: TcpStream) -> io::Result<()> {
                 let count = result?;
                 open = count > 0;
                 if !failed {
-                    failed = answer(&mut reader, &buffer[..count], &mut output).is_err();
+                    failed = answer(&mut reader, &buffer[..count], store, &mut output).is_err();
                 }
             }
         }
@@ -97,11 +102,12 @@ async fn handle_connection(mut stream: TcpStream) -> io::Result<()> {
 fn answer(
     reader: &mut RequestReader,
     mut input: &[u8],
+    store: &Store,
     output: &mut Output,
 ) -> Result<(), RequestError> {
     loop {
         match reader.read(&mut input) {
-            Ok(Some(request)) => output.push(&command::execute(request)),
+            Ok(Some(request)) => output.push(&command::execute(request, store)),
             Ok(None) => return Ok(()),
             Err(error) => {
                 let message = format!("ERR Protocol error: {error}");
