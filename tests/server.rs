@@ -75,11 +75,13 @@ impl Client {
 }
 
 fn bulk(bytes: &[u8]) -> Vec<u8> {
-    Value::BulkString(bytes.to_vec()).to_bytes()
+    Value::BulkString(bytes.to_vec().into()).to_bytes()
 }
 
 fn request(parts: &[&[u8]]) -> Vec<u8> {
-    let parts = parts.iter().map(|part| Value::BulkString(part.to_vec()));
+    let parts = parts
+        .iter()
+        .map(|part| Value::BulkString(part.to_vec().into()));
     Value::Array(parts.collect()).to_bytes()
 }
 
@@ -291,4 +293,41 @@ fn large_values_round_trip() {
         .collect();
     client.check(&[b"ECHO", &value], &bulk(&value));
     client.check(&[b"PING"], b"+PONG\r\n");
+}
+
+#[test]
+fn stored_binary_data_round_trips() {
+    let mut client = Client::connect(start());
+    let binary: Vec<u8> = (0..=255).chain(*b"\r\n$1\r\n").collect();
+    client.check(&[b"GET", &binary], b"$-1\r\n");
+    client.check(&[b"SET", &binary, &binary], b"+OK\r\n");
+    client.check(&[b"GET", &binary], &bulk(&binary));
+    client.check(&[b"SET", b"", b""], b"+OK\r\n");
+    client.check(&[b"GET", b""], b"$0\r\n\r\n");
+    client.check(&[b"EXISTS", b"", &binary, b""], b":3\r\n");
+    client.check(&[b"DEL", b"", &binary, b""], b":2\r\n");
+
+    let large = binary.repeat(32 * 1024);
+    client.check(&[b"SET", b"large", &large], b"+OK\r\n");
+    client.check(&[b"GET", b"large"], &bulk(&large));
+    client.check(&[b"GET", b"large"], &bulk(&large));
+}
+
+#[test]
+fn connections_share_one_store() {
+    let address = start();
+    let mut first = Client::connect(address);
+    let mut second = Client::connect(address);
+    first.check(&[b"SET", b"key", b"value"], b"+OK\r\n");
+    second.check(&[b"GET", b"key"], b"$5\r\nvalue\r\n");
+    second.check(&[b"DEL", b"key"], b":1\r\n");
+    first.check(&[b"GET", b"key"], b"$-1\r\n");
+
+    // Values outlive the connection that set them.
+    first.check(&[b"SET", b"key", b"again"], b"+OK\r\n");
+    drop(first);
+    second.check(&[b"GET", b"key"], b"$5\r\nagain\r\n");
+
+    // Another server has its own store.
+    Client::connect(start()).check(&[b"EXISTS", b"key"], b":0\r\n");
 }
