@@ -1,6 +1,7 @@
 //! The TCP server: accepts connections and moves bytes. What commands do is
 //! decided in `command`.
 
+use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::time::Duration;
 
@@ -9,16 +10,16 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time;
 
 use crate::command;
-use crate::request::RequestReader;
+use crate::request::{RequestError, RequestReader};
 use crate::resp::Value;
 
 /// The size of each connection's read buffer. It never grows, because the
 /// request reader takes everything out of it after each read.
 const READ_BUFFER: usize = 16 * 1024;
 
-/// Replies are sent once this many bytes are waiting, even if more requests
-/// have already been received. A reply buffer larger than this is not kept.
-const REPLY_BUFFER: usize = 64 * 1024;
+/// Waiting replies are kept in chunks. A chunk that has reached this size gets
+/// no further replies, so that memory is released as chunks are sent.
+const OUTPUT_CHUNK: usize = 64 * 1024;
 
 /// How long to wait before accepting again after a failure, such as running out
 /// of file descriptors, which would otherwise repeat immediately.
@@ -49,47 +50,106 @@ pub async fn serve(listener: TcpListener) -> ! {
 
 /// Answers requests until the client disconnects or breaks the protocol.
 ///
-/// Nothing is read while replies are being sent, so a client that does not
-/// read its replies cannot make them pile up in memory.
+/// Requests are read even while replies are waiting to be sent, because many
+/// clients send a whole pipeline before they read the first reply. As in Redis,
+/// there is no limit on the waiting replies: any limit would leave such a client
+/// and the server waiting for each other.
 async fn handle_connection(mut stream: TcpStream) -> io::Result<()> {
     // Replies are already batched, so delaying them further only adds latency.
     stream.set_nodelay(true)?;
+    let (mut receiver, mut sender) = stream.split();
     let mut buffer = vec![0; READ_BUFFER];
     let mut reader = RequestReader::default();
-    let mut replies = Vec::new();
-    loop {
-        let count = stream.read(&mut buffer).await?;
-        if count == 0 {
-            return Ok(());
-        }
-        let mut input = &buffer[..count];
-        loop {
-            match reader.read(&mut input) {
-                Ok(Some(request)) => {
-                    command::execute(request).encode(&mut replies);
-                    if replies.len() >= REPLY_BUFFER {
-                        send(&mut stream, &mut replies).await?;
-                    }
+    let mut output = Output::default();
+    // Whether the client may still send something.
+    let mut open = true;
+    // Whether the client has broken the protocol. Its input is then discarded.
+    let mut failed = false;
+    while !output.is_empty() || (open && !failed) {
+        tokio::select! {
+            // Sending comes first, so that replies only pile up when the client
+            // does not take them.
+            biased;
+            result = sender.write(output.front()), if !output.is_empty() => {
+                match result? {
+                    0 => return Err(io::ErrorKind::WriteZero.into()),
+                    count => output.advance(count),
                 }
-                Ok(None) => break,
-                Err(error) => {
-                    let message = format!("ERR Protocol error: {error}");
-                    Value::Error(message.into_bytes()).encode(&mut replies);
-                    send(&mut stream, &mut replies).await?;
-                    return close(stream, &mut buffer).await;
+            }
+            result = receiver.read(&mut buffer), if open => {
+                let count = result?;
+                open = count > 0;
+                if !failed {
+                    failed = answer(&mut reader, &buffer[..count], &mut output).is_err();
                 }
             }
         }
-        send(&mut stream, &mut replies).await?;
+    }
+    if open {
+        close(stream, &mut buffer).await
+    } else {
+        Ok(())
     }
 }
 
-/// Sends and clears `replies`, and releases its memory if it has grown large.
-async fn send(stream: &mut TcpStream, replies: &mut Vec<u8>) -> io::Result<()> {
-    stream.write_all(replies).await?;
-    replies.clear();
-    replies.shrink_to(REPLY_BUFFER);
-    Ok(())
+/// Runs the requests that `input` completes and adds their replies to `output`.
+/// A protocol error is added as the last reply and then returned.
+fn answer(
+    reader: &mut RequestReader,
+    mut input: &[u8],
+    output: &mut Output,
+) -> Result<(), RequestError> {
+    loop {
+        match reader.read(&mut input) {
+            Ok(Some(request)) => output.push(&command::execute(request)),
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                let message = format!("ERR Protocol error: {error}");
+                output.push(&Value::Error(message.into_bytes()));
+                return Err(error);
+            }
+        }
+    }
+}
+
+/// Encoded replies that are waiting to be sent.
+#[derive(Default)]
+struct Output {
+    /// None of these are empty.
+    chunks: VecDeque<Vec<u8>>,
+    /// How much of the first chunk has been sent, which is never all of it.
+    sent: usize,
+}
+
+impl Output {
+    fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    fn push(&mut self, reply: &Value) {
+        match self.chunks.back_mut() {
+            Some(chunk) if chunk.len() < OUTPUT_CHUNK => reply.encode(chunk),
+            _ => {
+                let mut chunk = Vec::new();
+                reply.encode(&mut chunk);
+                self.chunks.push_back(chunk);
+            }
+        }
+    }
+
+    /// The bytes to send next. Empty only if nothing is waiting.
+    fn front(&self) -> &[u8] {
+        self.chunks.front().map_or(&[], |chunk| &chunk[self.sent..])
+    }
+
+    /// Removes the first `count` bytes of [`Self::front`], which were sent.
+    fn advance(&mut self, count: usize) {
+        self.sent += count;
+        if self.front().is_empty() {
+            self.chunks.pop_front();
+            self.sent = 0;
+        }
+    }
 }
 
 /// Closes a connection on which the client may still be sending.

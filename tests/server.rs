@@ -181,26 +181,37 @@ fn stalled_clients_do_not_block_others() {
 #[test]
 fn a_client_that_does_not_read_replies_does_not_block_others() {
     let address = start();
-    let stuck = Client::connect(address).0;
-    stuck.set_nonblocking(true).unwrap();
-    let echo = request(&[b"ECHO", &[b'x'; 100_000]]);
-    // Send until the server has stopped reading and all buffers are full.
-    let mut offset = 0;
-    let mut stalls = 0;
-    while stalls < 10 {
-        match (&stuck).write(&echo[offset..]) {
-            Ok(count) => {
-                offset = (offset + count) % echo.len();
-                stalls = 0;
-            }
-            Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                stalls += 1;
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => panic!("{error}"),
-        }
-    }
+    let mut stuck = Client::connect(address);
+    // Far more than the socket buffers hold, so replies are left waiting.
+    stuck.send(&request(&[b"ECHO", &[b'x'; 100_000]]).repeat(300));
     Client::connect(address).check(&[b"PING"], b"+PONG\r\n");
+}
+
+#[test]
+fn a_large_pipeline_can_be_sent_before_reading_any_reply() {
+    let mut client = Client::connect(start());
+    // 60 MB in each direction, which socket buffers alone cannot hold.
+    let value = |i: usize| format!("{i:010}").repeat(10_000).into_bytes();
+    for i in 0..600 {
+        client.send(&request(&[b"ECHO", &value(i)]));
+    }
+    for i in 0..600 {
+        client.expect(&bulk(&value(i)));
+    }
+    client.check(&[b"PING"], b"+PONG\r\n");
+}
+
+#[test]
+fn a_protocol_error_after_a_large_pipeline_is_the_last_reply() {
+    let mut client = Client::connect(start());
+    let value = [b'x'; 100_000];
+    client.send(&request(&[b"ECHO", &value]).repeat(300));
+    // The client keeps sending after the error, still without reading.
+    client.send(&vec![b'!'; 30_000_000]);
+    for _ in 0..300 {
+        client.expect(&bulk(&value));
+    }
+    client.expect_last(b"-ERR Protocol error: expected '*', got '!'\r\n");
 }
 
 #[test]
