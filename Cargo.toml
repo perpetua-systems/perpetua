@@ -6,3 +6,4 @@ description = "An in-memory cache that supports a subset of Redis commands"
 publish = false
 
 [dependencies]
+tokio = { version = "1.55.1", features = ["net", "rt-multi-thread", "macros", "io-util", "time"] }
