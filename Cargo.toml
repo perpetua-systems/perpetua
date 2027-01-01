@@ -1,0 +1,8 @@
+[package]
+name = "perpetua"
+version = "0.1.0"
+edition = "2024"
+description = "An in-memory cache that supports a subset of Redis commands"
+publish = false
+
+[dependencies]
