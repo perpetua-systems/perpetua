@@ -4,7 +4,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use perpetua::resp::Value;
 use tokio::net::TcpListener;
@@ -330,4 +330,25 @@ fn connections_share_one_store() {
 
     // Another server has its own store.
     Client::connect(start()).check(&[b"EXISTS", b"key"], b":0\r\n");
+}
+
+#[test]
+fn keys_expire_as_time_passes() {
+    let mut client = Client::connect(start());
+    client.check(&[b"SET", b"long", b"1", b"EX", b"100000"], b"+OK\r\n");
+    client.check(&[b"SET", b"short", b"1", b"PX", b"1"], b"+OK\r\n");
+    let start = Instant::now();
+    // Both replies have the same length.
+    client.send(&request(&[b"EXISTS", b"short"]));
+    let mut reply = [0; 4];
+    client.0.read_exact(&mut reply).unwrap();
+    while &reply != b":0\r\n" {
+        assert!(start.elapsed() < TIMEOUT, "the key did not expire");
+        thread::sleep(Duration::from_millis(1));
+        client.send(&request(&[b"EXISTS", b"short"]));
+        client.0.read_exact(&mut reply).unwrap();
+    }
+    client.check(&[b"TTL", b"short"], b":-2\r\n");
+    client.check(&[b"PERSIST", b"long"], b":1\r\n");
+    client.check(&[b"TTL", b"long"], b":-1\r\n");
 }
