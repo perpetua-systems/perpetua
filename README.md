@@ -37,8 +37,9 @@ values can be any bytes.
 | `PERSIST key`                                   | `1` after removing the expiry, or `0` if there is none                    |
 
 A key behaves as if it does not exist from the moment its time passes. Its memory
-is freed when a command next uses the key, not before. `EXPIRE` with zero or
-negative seconds deletes the key. Changes to the system time do not affect expiry.
+is freed when a command next uses the key, or else in the background, usually
+within a second. `EXPIRE` with zero or negative seconds deletes the key. Changes
+to the system time do not affect expiry.
 
 ## Tests
 
